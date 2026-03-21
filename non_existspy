@@ -1,0 +1,114 @@
+## ADD HERE general_settings:
+#  custom_auth: custom_auth_logic.user_api_key_auth
+##
+import logging
+import os
+from typing import Literal
+
+from fastapi import HTTPException, Request
+
+from litellm.caching.caching import DualCache
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+
+logger = logging.getLogger("litellm-proxy")
+
+INVALID_API_KEY_MESSAGE = (
+    "המפתח ששלחת אינו קיים במערכת. נא לפנות למנהל המערכת."
+)
+
+
+def _normalize_api_key(api_key: str) -> str:
+    api_key = (api_key or "").strip()
+    if api_key.startswith("Bearer "):
+        return api_key.replace("Bearer ", "", 1).strip()
+    if api_key.startswith("bearer "):
+        return api_key.replace("bearer ", "", 1).strip()
+    return api_key
+
+
+def _get_valid_api_keys() -> set[str]:
+    valid_keys: set[str] = set()
+
+    master_key = os.getenv("LITELLM_MASTER_KEY", "").strip()
+    if master_key:
+        valid_keys.add(master_key)
+
+    extra_keys = os.getenv("CUSTOM_VALID_API_KEYS", "").strip()
+    if extra_keys:
+        valid_keys.update(
+            key.strip() for key in extra_keys.split(",") if key.strip()
+        )
+
+    return valid_keys
+
+
+async def user_api_key_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+    """
+    OSS custom auth.
+
+    Note: this replaces LiteLLM's built-in virtual key auth in open-source mode.
+    By default this accepts:
+    - LITELLM_MASTER_KEY
+    - any keys listed in CUSTOM_VALID_API_KEYS (comma-separated)
+    """
+    normalized_key = _normalize_api_key(api_key)
+    valid_keys = _get_valid_api_keys()
+
+    if normalized_key in valid_keys:
+        return UserAPIKeyAuth(
+            api_key=normalized_key,
+            user_id="custom-auth-user",
+            key_alias="custom-auth-key",
+        )
+
+    raise ProxyException(
+        message=INVALID_API_KEY_MESSAGE,
+        type="auth_error",
+        param="api_key",
+        code=401,
+    )
+
+
+class ClaudeClientEnforcer(CustomLogger):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: Literal[
+            "completion",
+            "text_completion",
+            "embeddings",
+            "image_generation",
+            "moderation",
+            "audio_transcription",
+            "anthropic_messages",
+        ],
+    ):
+        api_key_tags = getattr(user_api_key_dict, "tags", []) or []
+
+        is_claude_client = call_type == "anthropic_messages"
+        has_claude_tag = "CLAUDE" in api_key_tags
+
+        if is_claude_client and not has_claude_tag:
+            logger.warning("Claude client requires CLAUDE tag, but tag is missing.")
+            raise HTTPException(
+                status_code=403,
+                detail="Claude client requires API key with CLAUDE tag",
+            )
+
+        if has_claude_tag and not is_claude_client:
+            logger.warning(
+                "API key with CLAUDE tag may only be used by CLAUDE client."
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="API key with CLAUDE tag may only be used by CLAUDE client",
+            )
+
+        logger.debug("Request passed Claude client enforcement")
+        return data
+
+
+proxy_handler_instance = ClaudeClientEnforcer()
